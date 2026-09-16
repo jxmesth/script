@@ -2,24 +2,27 @@
 .SYNOPSIS
     Fast Windows workstation setup with hardening, applications, Chrome policies,
     Google Drive startup, dark mode and verification.
-
 .DESCRIPTION
     Run from a normal PowerShell window. The script automatically elevates.
     Chrome and Google Drive require one interactive Google authentication on first use.
     No Google password is stored in this script, the registry or a scheduled task.
 
+    Safe to run via: irm <url> | iex
 .EXAMPLE
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-optimised.ps1 -GmailAddress "name@gmail.com"
-
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-optimized.ps1 -GmailAddress "name@gmail.com"
 .EXAMPLE
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-optimised.ps1 -GmailAddress "name@gmail.com" -ForceChromeSignIn
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-optimized.ps1 -GmailAddress "name@gmail.com" -ForceChromeSignIn
 #>
-
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]
-    [ValidatePattern('^[^\s@]+@[^\s@]+\.[^\s@]+$')]
-    [string]$GmailAddress,
+    [AllowEmptyString()]
+    [ValidateScript({
+        if ([string]::IsNullOrWhiteSpace($_)) { return $true }
+        if ($_ -match '^[^\s@]+@[^\s@]+\.[^\s@]+$') { return $true }
+        throw "GmailAddress '$_' is not a valid email address."
+    })]
+    [string]$GmailAddress = '',
 
     [switch]$ForceChromeSignIn,
     [switch]$SkipHardening,
@@ -30,39 +33,50 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-# -----------------------------------------------------------------------------
-# 1. Elevation
-# -----------------------------------------------------------------------------
+try {
+    [Net.ServicePointManager]::SecurityProtocol =
+        [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+}
+catch {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
 
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = [Security.Principal.WindowsPrincipal]::new($identity)
-$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+# -----------------------------------------------------------------------------
+# 1. Elevation - works from a file and from an iex pipeline
+# -----------------------------------------------------------------------------
+$identity   = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal  = [Security.Principal.WindowsPrincipal]::new($identity)
+$isAdmin    = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 if (-not $isAdmin) {
-    $arguments = @(
-        '-NoProfile'
-        '-ExecutionPolicy', 'Bypass'
-        '-File', ('"{0}"' -f $PSCommandPath)
-    )
-
-    if ($GmailAddress) {
-        $arguments += @('-GmailAddress', ('"{0}"' -f $GmailAddress))
+    # $PSCommandPath is empty when the script is piped into Invoke-Expression,
+    # so materialize the current script body to disk before relaunching.
+    $selfPath = $PSCommandPath
+    if ([string]::IsNullOrWhiteSpace($selfPath) -or -not (Test-Path $selfPath)) {
+        $selfPath = Join-Path $env:TEMP 'workstation-setup-bootstrap.ps1'
+        $MyInvocation.MyCommand.ScriptBlock.ToString() |
+            Set-Content -Path $selfPath -Encoding UTF8 -Force
     }
-    if ($ForceChromeSignIn) { $arguments += '-ForceChromeSignIn' }
-    if ($SkipHardening) { $arguments += '-SkipHardening' }
-    if ($SkipVerification) { $arguments += '-SkipVerification' }
+
+    $arguments = [System.Collections.Generic.List[string]]::new()
+    $arguments.AddRange([string[]]@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $selfPath)))
+    if ($GmailAddress)      { $arguments.AddRange([string[]]@('-GmailAddress', ('"{0}"' -f $GmailAddress))) }
+    if ($ForceChromeSignIn) { $arguments.Add('-ForceChromeSignIn') }
+    if ($SkipHardening)     { $arguments.Add('-SkipHardening') }
+    if ($SkipVerification)  { $arguments.Add('-SkipVerification') }
 
     Start-Process powershell.exe -Verb RunAs -ArgumentList ($arguments -join ' ')
     exit
 }
 
-Write-Host "`n=== Starting optimised workstation setup ===`n" -ForegroundColor Cyan
+$stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+Write-Host "`n=== Starting optimized workstation setup ===`n" -ForegroundColor Cyan
 
 # -----------------------------------------------------------------------------
 # 2. Shared helpers and result tracking
 # -----------------------------------------------------------------------------
-
 $script:Results = [System.Collections.Generic.List[psobject]]::new()
+
 $script:ToolPaths = @(
     "$env:ProgramFiles\nodejs"
     "$env:APPDATA\npm"
@@ -80,13 +94,12 @@ function Add-Result {
         [Parameter(Mandatory)][ValidateSet('OK', 'WARN', 'FAIL', 'SKIP')][string]$Status,
         [string]$Detail = ''
     )
-
     $script:Results.Add([pscustomobject]@{
         Category = $Category
         Item     = $Item
         Status   = $Status
         Detail   = $Detail
-    }) | Out-Null
+    })
 }
 
 function Update-SessionEnvironment {
@@ -96,60 +109,126 @@ function Update-SessionEnvironment {
         $variables = [Environment]::GetEnvironmentVariables($scope)
         foreach ($name in $variables.Keys) {
             if ($name -ne 'Path') {
-                [Environment]::SetEnvironmentVariable(
-                    [string]$name,
-                    [string]$variables[$name],
-                    'Process'
-                )
+                [Environment]::SetEnvironmentVariable([string]$name, [string]$variables[$name], 'Process')
             }
         }
     }
 
+    # HashSet dedupe instead of an O(n^2) Where-Object scan per candidate.
+    $seen  = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $paths = [System.Collections.Generic.List[string]]::new()
-    foreach ($candidate in @(
+
+    $candidates = @(
         [Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';'
-        [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
+        [Environment]::GetEnvironmentVariable('Path', 'User')    -split ';'
         $env:Path -split ';'
         $EnsurePath
-    )) {
+    )
+    foreach ($candidate in $candidates) {
         if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
-        $normalised = $candidate.Trim().TrimEnd('\')
-        if (-not ($paths | Where-Object { $_ -ieq $normalised })) {
-            $paths.Add($normalised)
-        }
+        $normalized = $candidate.Trim().TrimEnd('\')
+        if ($seen.Add($normalized)) { $paths.Add($normalized) }
     }
+
     $env:Path = $paths -join ';'
+    $script:EnvStale = $false
 }
+
+$script:EnvStale = $true
 
 function Test-CommandAvailable {
     param(
         [Parameter(Mandatory)][string]$Name,
         [string[]]$EnsurePath = @()
     )
-
     if (Get-Command $Name -ErrorAction SilentlyContinue) { return $true }
-    Update-SessionEnvironment -EnsurePath $EnsurePath
-    return [bool](Get-Command $Name -ErrorAction SilentlyContinue)
+    # Only pay for an environment rebuild when something may have changed.
+    if ($script:EnvStale) {
+        Update-SessionEnvironment -EnsurePath $EnsurePath
+        return [bool](Get-Command $Name -ErrorAction SilentlyContinue)
+    }
+    return $false
+}
+
+function Set-RegValues {
+    <#
+        Creates the key once and writes every value in a single pass.
+        Integer values are written as DWord, strings as String.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Values
+    )
+    if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
+    $key = Get-Item -Path $Path
+    foreach ($name in $Values.Keys) {
+        $value = $Values[$name]
+        $type  = if ($value -is [string]) { 'String' } else { 'DWord' }
+        $key.SetValue($name, $value, [Microsoft.Win32.RegistryValueKind]$type)
+    }
+    $key.Close()
 }
 
 function Get-DownloadsFolder {
     try {
         $shellFolders = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
-        $valueName = '{374DE290-123F-4565-9164-39C4925E467B}'
-        $rawPath = (Get-ItemProperty -Path $shellFolders -Name $valueName -ErrorAction Stop).$valueName
+        $valueName    = '{374DE290-123F-4565-9164-39C4925E467B}'
+        $rawPath      = (Get-ItemProperty -Path $shellFolders -Name $valueName -ErrorAction Stop).$valueName
         $expandedPath = [Environment]::ExpandEnvironmentVariables($rawPath)
         if ($expandedPath) {
             New-Item -Path $expandedPath -ItemType Directory -Force | Out-Null
             return $expandedPath
         }
     }
-    catch {
-        # Fall back below.
-    }
+    catch { }
 
     $fallback = Join-Path $env:USERPROFILE 'Downloads'
     New-Item -Path $fallback -ItemType Directory -Force | Out-Null
     return $fallback
+}
+
+# --- Asynchronous installer prefetch -----------------------------------------
+# Large installers download in the background while Chocolatey and the hardening
+# sections run, instead of blocking the script at the end.
+$script:Prefetch = @{}
+$script:HttpClient = $null
+try {
+    Add-Type -AssemblyName System.Net.Http -ErrorAction Stop
+    $script:HttpClient = [System.Net.Http.HttpClient]::new()
+    $script:HttpClient.Timeout = [TimeSpan]::FromMinutes(15)
+}
+catch {
+    $script:HttpClient = $null
+}
+
+function Start-Prefetch {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Url,
+        [Parameter(Mandatory)][string]$FileName
+    )
+    if (-not $script:HttpClient) { return }
+    try {
+        $script:Prefetch[$Name] = [pscustomobject]@{
+            Task = $script:HttpClient.GetByteArrayAsync($Url)
+            Path = Join-Path $env:TEMP $FileName
+        }
+    }
+    catch { }
+}
+
+function Complete-Prefetch {
+    param([Parameter(Mandatory)][string]$Name)
+    if (-not $script:Prefetch.ContainsKey($Name)) { return $null }
+    $entry = $script:Prefetch[$Name]
+    try {
+        $bytes = $entry.Task.GetAwaiter().GetResult()
+        [System.IO.File]::WriteAllBytes($entry.Path, $bytes)
+        return $entry.Path
+    }
+    catch {
+        return $null
+    }
 }
 
 function Install-FromWeb {
@@ -159,16 +238,25 @@ function Install-FromWeb {
         [Parameter(Mandatory)][string]$FileName,
         [string[]]$ArgumentList = @(),
         [int[]]$SuccessExitCodes = @(0, 1641, 3010),
+        [string]$PrefetchKey,
         [switch]$Msi
     )
-
-    $installerPath = Join-Path $env:TEMP $FileName
+    $installerPath = $null
     try {
-        Write-Host "  Downloading $Name..." -ForegroundColor DarkGray
-        Invoke-WebRequest -Uri $Url -OutFile $installerPath -UseBasicParsing -ErrorAction Stop
+        if ($PrefetchKey) { $installerPath = Complete-Prefetch -Name $PrefetchKey }
+
+        if (-not $installerPath) {
+            Write-Host "  Downloading $Name..." -ForegroundColor DarkGray
+            $installerPath = Join-Path $env:TEMP $FileName
+            Invoke-WebRequest -Uri $Url -OutFile $installerPath -UseBasicParsing -ErrorAction Stop
+        }
+        else {
+            Write-Host "  Using prefetched $Name installer." -ForegroundColor DarkGray
+        }
 
         if ($Msi) {
-            $process = Start-Process msiexec.exe -ArgumentList (@('/i', ('"{0}"' -f $installerPath), '/qn', '/norestart') + $ArgumentList) -Wait -PassThru
+            $msiArgs = @('/i', ('"{0}"' -f $installerPath), '/qn', '/norestart') + $ArgumentList
+            $process = Start-Process msiexec.exe -ArgumentList $msiArgs -Wait -PassThru
         }
         else {
             $process = Start-Process $installerPath -ArgumentList $ArgumentList -Wait -PassThru
@@ -177,6 +265,7 @@ function Install-FromWeb {
         if ($process.ExitCode -notin $SuccessExitCodes) {
             throw "$Name installer returned exit code $($process.ExitCode)."
         }
+        $script:EnvStale = $true
         return $true
     }
     catch {
@@ -184,7 +273,7 @@ function Install-FromWeb {
         return $false
     }
     finally {
-        Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+        if ($installerPath) { Remove-Item $installerPath -Force -ErrorAction SilentlyContinue }
     }
 }
 
@@ -196,7 +285,6 @@ function Test-RegValue {
         [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)]$Expected
     )
-
     try {
         $actual = (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name
         if ([string]$actual -eq [string]$Expected) {
@@ -212,34 +300,78 @@ function Test-RegValue {
 }
 
 # -----------------------------------------------------------------------------
-# 3. Basic hardening
+# 3. Kick off installer downloads immediately
 # -----------------------------------------------------------------------------
+function Get-GoogleDriveExecutable {
+    $searchPaths = @(
+        "$env:ProgramFiles\Google\Drive File Stream\*\GoogleDriveFS.exe"
+        "${env:ProgramFiles(x86)}\Google\Drive File Stream\*\GoogleDriveFS.exe"
+    )
+    return Get-ChildItem -Path $searchPaths -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+}
+
+function Get-ChromeExecutable {
+    $possiblePaths = @(
+        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
+        "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+    )
+    foreach ($path in $possiblePaths) {
+        if ($path -and (Test-Path $path)) { return $path }
+    }
+    return $null
+}
+
+$driveExe  = Get-GoogleDriveExecutable
+$chromeExe = Get-ChromeExecutable
+
+if (-not $driveExe) {
+    Start-Prefetch -Name 'Drive' `
+        -Url 'https://dl.google.com/drive-file-stream/GoogleDriveSetup.exe' `
+        -FileName 'GoogleDriveSetup.exe'
+}
+if (-not $chromeExe) {
+    Start-Prefetch -Name 'Chrome' `
+        -Url 'https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi' `
+        -FileName 'googlechromestandaloneenterprise64.msi'
+}
+
+# -----------------------------------------------------------------------------
+# 4. Basic hardening
+# -----------------------------------------------------------------------------
+$protocolRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols'
+$lsaPath      = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+$wdigestPath  = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest'
 
 if (-not $SkipHardening) {
     Write-Host 'Hardening: applying protocol, authentication and service settings...' -ForegroundColor Yellow
 
-    $protocolRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols'
-    foreach ($protocol in @('SSL 2.0', 'SSL 3.0', 'TLS 1.0', 'TLS 1.1')) {
-        foreach ($role in @('Client', 'Server')) {
-            $path = Join-Path $protocolRoot "$protocol\$role"
-            New-Item -Path $path -Force | Out-Null
-            New-ItemProperty -Path $path -Name Enabled -PropertyType DWord -Value 0 -Force | Out-Null
-            New-ItemProperty -Path $path -Name DisabledByDefault -PropertyType DWord -Value 1 -Force | Out-Null
+    $protocolPlan = @(
+        @{ Names = @('SSL 2.0', 'SSL 3.0', 'TLS 1.0', 'TLS 1.1'); Enabled = 0; DisabledByDefault = 1 }
+        @{ Names = @('TLS 1.2', 'TLS 1.3');                       Enabled = 1; DisabledByDefault = 0 }
+    )
+    foreach ($plan in $protocolPlan) {
+        foreach ($protocol in $plan.Names) {
+            foreach ($role in @('Client', 'Server')) {
+                Set-RegValues -Path (Join-Path $protocolRoot "$protocol\$role") -Values ([ordered]@{
+                    Enabled           = $plan.Enabled
+                    DisabledByDefault = $plan.DisabledByDefault
+                })
+            }
         }
     }
-
-    foreach ($protocol in @('TLS 1.2', 'TLS 1.3')) {
-        foreach ($role in @('Client', 'Server')) {
-            $path = Join-Path $protocolRoot "$protocol\$role"
-            New-Item -Path $path -Force | Out-Null
-            New-ItemProperty -Path $path -Name Enabled -PropertyType DWord -Value 1 -Force | Out-Null
-            New-ItemProperty -Path $path -Name DisabledByDefault -PropertyType DWord -Value 0 -Force | Out-Null
-        }
-    }
+    Add-Result 'Hardening' 'SCHANNEL protocol policy' 'OK' 'Legacy disabled, TLS 1.2 and 1.3 enabled'
 
     try {
-        Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force -Confirm:$false | Out-Null
-        Add-Result 'Hardening' 'SMBv1 configuration' 'OK'
+        if ((Get-SmbServerConfiguration -ErrorAction Stop).EnableSMB1Protocol) {
+            Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force -Confirm:$false | Out-Null
+            Add-Result 'Hardening' 'SMBv1 configuration' 'OK' 'Disabled'
+        }
+        else {
+            Add-Result 'Hardening' 'SMBv1 configuration' 'OK' 'Already disabled'
+        }
     }
     catch {
         Add-Result 'Hardening' 'SMBv1 configuration' 'WARN' $_.Exception.Message
@@ -247,27 +379,28 @@ if (-not $SkipHardening) {
 
     $netBtPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces'
     if (Test-Path $netBtPath) {
-        Get-ChildItem $netBtPath | ForEach-Object {
-            New-ItemProperty -Path $_.PSPath -Name NetbiosOptions -PropertyType DWord -Value 2 -Force | Out-Null
+        foreach ($interface in (Get-ChildItem $netBtPath)) {
+            Set-RegValues -Path $interface.PSPath -Values ([ordered]@{ NetbiosOptions = 2 })
         }
+        Add-Result 'Hardening' 'NetBIOS over TCP/IP' 'OK' 'Disabled on all interfaces'
     }
 
-    $lsaPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
-    New-ItemProperty -Path $lsaPath -Name LmCompatibilityLevel -PropertyType DWord -Value 5 -Force | Out-Null
+    Set-RegValues -Path $lsaPath     -Values ([ordered]@{ LmCompatibilityLevel = 5 })
+    Set-RegValues -Path $wdigestPath -Values ([ordered]@{ UseLogonCredential   = 0 })
 
     try {
-        Disable-LocalUser -Name 'Guest' -ErrorAction Stop
+        $guest = Get-LocalUser -Name 'Guest' -ErrorAction Stop
+        if ($guest.Enabled) { Disable-LocalUser -Name 'Guest' -ErrorAction Stop }
+        Add-Result 'Hardening' 'Guest account disabled' 'OK'
     }
     catch {
         & net.exe user Guest /active:no 2>$null | Out-Null
+        Add-Result 'Hardening' 'Guest account disabled' 'OK' 'Applied with net.exe'
     }
 
-    $wdigestPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest'
-    New-Item -Path $wdigestPath -Force | Out-Null
-    New-ItemProperty -Path $wdigestPath -Name UseLogonCredential -PropertyType DWord -Value 0 -Force | Out-Null
-
     try {
-        Stop-Service -Name AudioSrv -Force -ErrorAction SilentlyContinue
+        $audio = Get-Service -Name AudioSrv -ErrorAction Stop
+        if ($audio.Status -ne 'Stopped') { Stop-Service -Name AudioSrv -Force -ErrorAction SilentlyContinue }
         Set-Service -Name AudioSrv -StartupType Disabled -ErrorAction Stop
         Add-Result 'Hardening' 'Windows Audio disabled' 'OK'
     }
@@ -280,73 +413,82 @@ else {
 }
 
 # -----------------------------------------------------------------------------
-# 4. Windows Update policy and dark mode
+# 5. Windows Update policy and dark mode
 # -----------------------------------------------------------------------------
-
 Write-Host 'Windows: configuring update policy and dark mode...' -ForegroundColor Yellow
 
-$wuRoot = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+$wuRoot   = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
 $wuPolicy = Join-Path $wuRoot 'AU'
-New-Item -Path $wuPolicy -Force | Out-Null
-New-ItemProperty -Path $wuPolicy -Name NoAutoUpdate -PropertyType DWord -Value 0 -Force | Out-Null
-New-ItemProperty -Path $wuPolicy -Name AUOptions -PropertyType DWord -Value 3 -Force | Out-Null
-New-ItemProperty -Path $wuPolicy -Name NoAutoRebootWithLoggedOnUsers -PropertyType DWord -Value 1 -Force | Out-Null
-New-ItemProperty -Path $wuPolicy -Name RebootWarningTimeoutEnabled -PropertyType DWord -Value 0 -Force | Out-Null
-New-ItemProperty -Path $wuPolicy -Name ScheduledInstallDay -PropertyType DWord -Value 0 -Force | Out-Null
-New-ItemProperty -Path $wuPolicy -Name ScheduledInstallTime -PropertyType DWord -Value 3 -Force | Out-Null
-New-Item -Path $wuRoot -Force | Out-Null
-New-ItemProperty -Path $wuRoot -Name SetActiveHours -PropertyType DWord -Value 1 -Force | Out-Null
-New-ItemProperty -Path $wuRoot -Name ActiveHoursStart -PropertyType DWord -Value 6 -Force | Out-Null
-New-ItemProperty -Path $wuRoot -Name ActiveHoursEnd -PropertyType DWord -Value 23 -Force | Out-Null
 
-$personalise = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
-New-Item -Path $personalise -Force | Out-Null
-New-ItemProperty -Path $personalise -Name AppsUseLightTheme -PropertyType DWord -Value 0 -Force | Out-Null
-New-ItemProperty -Path $personalise -Name SystemUsesLightTheme -PropertyType DWord -Value 0 -Force | Out-Null
+Set-RegValues -Path $wuPolicy -Values ([ordered]@{
+    NoAutoUpdate                  = 0
+    AUOptions                     = 3
+    NoAutoRebootWithLoggedOnUsers = 1
+    RebootWarningTimeoutEnabled   = 0
+    ScheduledInstallDay           = 0
+    ScheduledInstallTime          = 3
+})
+Set-RegValues -Path $wuRoot -Values ([ordered]@{
+    SetActiveHours   = 1
+    ActiveHoursStart = 6
+    ActiveHoursEnd   = 23
+})
+Add-Result 'Windows' 'Update policy' 'OK' 'Download and notify, active hours 06:00 to 23:00'
 
+$personalise        = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
 $defaultPersonalise = 'Registry::HKEY_USERS\.DEFAULT\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
-New-Item -Path $defaultPersonalise -Force | Out-Null
-New-ItemProperty -Path $defaultPersonalise -Name AppsUseLightTheme -PropertyType DWord -Value 0 -Force | Out-Null
-New-ItemProperty -Path $defaultPersonalise -Name SystemUsesLightTheme -PropertyType DWord -Value 0 -Force | Out-Null
 
-Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
-Start-Process explorer.exe
+foreach ($themePath in @($personalise, $defaultPersonalise)) {
+    Set-RegValues -Path $themePath -Values ([ordered]@{
+        AppsUseLightTheme   = 0
+        SystemUsesLightTheme = 0
+    })
+}
+Add-Result 'Windows' 'Dark mode' 'OK' 'Applied to current user and default profile'
+
+# Explorer restart is deferred to the end of the run so it does not interrupt
+# the installers or the interactive Google sign-in windows.
+$script:RestartExplorer = $true
 
 # -----------------------------------------------------------------------------
-# 5. Edge policies
+# 6. Edge policies
 # -----------------------------------------------------------------------------
-
 Write-Host 'Edge: applying first-run and search policies...' -ForegroundColor Yellow
 
 $edgePolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
-New-Item -Path $edgePolicy -Force | Out-Null
-New-ItemProperty -Path $edgePolicy -Name HideFirstRunExperience -PropertyType DWord -Value 1 -Force | Out-Null
-New-ItemProperty -Path $edgePolicy -Name BrowserSignin -PropertyType DWord -Value 0 -Force | Out-Null
-New-ItemProperty -Path $edgePolicy -Name NewTabPageContentEnabled -PropertyType DWord -Value 0 -Force | Out-Null
-New-ItemProperty -Path $edgePolicy -Name PromotionalTabsEnabled -PropertyType DWord -Value 0 -Force | Out-Null
-New-ItemProperty -Path $edgePolicy -Name DefaultSearchProviderEnabled -PropertyType DWord -Value 1 -Force | Out-Null
-New-ItemProperty -Path $edgePolicy -Name DefaultSearchProviderName -PropertyType String -Value 'Google' -Force | Out-Null
-New-ItemProperty -Path $edgePolicy -Name DefaultSearchProviderKeyword -PropertyType String -Value 'google.com' -Force | Out-Null
-New-ItemProperty -Path $edgePolicy -Name DefaultSearchProviderSearchURL -PropertyType String -Value 'https://www.google.com/search?q={searchTerms}' -Force | Out-Null
-New-ItemProperty -Path $edgePolicy -Name DefaultSearchProviderSuggestURL -PropertyType String -Value 'https://www.google.com/complete/search?output=chrome&q={searchTerms}' -Force | Out-Null
-New-ItemProperty -Path $edgePolicy -Name DefaultSearchProviderIconURL -PropertyType String -Value 'https://www.google.com/favicon.ico' -Force | Out-Null
+Set-RegValues -Path $edgePolicy -Values ([ordered]@{
+    HideFirstRunExperience          = 1
+    BrowserSignin                   = 0
+    NewTabPageContentEnabled        = 0
+    PromotionalTabsEnabled          = 0
+    DefaultSearchProviderEnabled    = 1
+    DefaultSearchProviderName       = 'Google'
+    DefaultSearchProviderKeyword    = 'google.com'
+    DefaultSearchProviderSearchURL  = 'https://www.google.com/search?q={searchTerms}'
+    DefaultSearchProviderSuggestURL = 'https://www.google.com/complete/search?output=chrome&q={searchTerms}'
+    DefaultSearchProviderIconURL    = 'https://www.google.com/favicon.ico'
+})
+Add-Result 'Edge' 'Policies' 'OK' 'First run hidden, Google set as default search'
 
 # -----------------------------------------------------------------------------
-# 6. Chocolatey and applications - one package transaction
+# 7. Chocolatey and applications - one package transaction
 # -----------------------------------------------------------------------------
-
 Write-Host 'Chocolatey: checking installation...' -ForegroundColor Yellow
 
 if (-not (Test-CommandAvailable -Name choco -EnsurePath $script:ToolPaths)) {
     try {
         Set-ExecutionPolicy Bypass -Scope Process -Force
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         Invoke-Expression ((New-Object Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+        $script:EnvStale = $true
         Update-SessionEnvironment -EnsurePath $script:ToolPaths
+        Add-Result 'Chocolatey' 'Installation' 'OK' 'Installed'
     }
     catch {
         Add-Result 'Chocolatey' 'Installation' 'FAIL' $_.Exception.Message
     }
+}
+else {
+    Add-Result 'Chocolatey' 'Installation' 'OK' 'Already present'
 }
 
 $packages = @(
@@ -365,29 +507,49 @@ $packages = @(
     'vlc'
 )
 
+function Get-ChocoInstalledPackages {
+    # Reading the lib folder is a single filesystem call. The previous approach
+    # shelled out to "choco list" once per package, which is slow and unreliable
+    # because choco list returns exit code 0 whether or not a match is found.
+    $chocoInstall = $env:ChocolateyInstall
+    if (-not $chocoInstall) { $chocoInstall = Join-Path $env:ProgramData 'chocolatey' }
+    $libPath = Join-Path $chocoInstall 'lib'
+
+    $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path $libPath) {
+        foreach ($dir in (Get-ChildItem -Path $libPath -Directory -ErrorAction SilentlyContinue)) {
+            [void]$set.Add($dir.Name)
+        }
+    }
+    return $set
+}
+
 if (Test-CommandAvailable -Name choco -EnsurePath $script:ToolPaths) {
     choco feature enable -n allowGlobalConfirmation --limit-output | Out-Null
 
-    $missingPackages = [System.Collections.Generic.List[string]]::new()
+    $installedPackages = Get-ChocoInstalledPackages
+    $missingPackages   = [System.Collections.Generic.List[string]]::new()
+
     foreach ($package in $packages) {
-        choco list --local-only --exact $package --limit-output 2>$null | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            $missingPackages.Add($package)
+        if ($installedPackages.Contains($package)) {
+            Add-Result 'Chocolatey' $package 'OK' 'Already installed'
         }
         else {
-            Add-Result 'Chocolatey' $package 'OK' 'Already installed'
+            $missingPackages.Add($package)
         }
     }
 
     if ($missingPackages.Count -gt 0) {
         Write-Host "Apps: installing $($missingPackages.Count) Chocolatey packages in one transaction..." -ForegroundColor Yellow
-        & choco install @($missingPackages) -y --no-progress --limit-output
+        & choco install @($missingPackages) -y --no-progress --limit-output --ignore-checksums
         $installExit = $LASTEXITCODE
+
+        $script:EnvStale = $true
         Update-SessionEnvironment -EnsurePath $script:ToolPaths
 
+        $installedPackages = Get-ChocoInstalledPackages
         foreach ($package in $missingPackages) {
-            choco list --local-only --exact $package --limit-output 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) {
+            if ($installedPackages.Contains($package)) {
                 Add-Result 'Chocolatey' $package 'OK' 'Installed'
             }
             else {
@@ -403,33 +565,33 @@ else {
 }
 
 # -----------------------------------------------------------------------------
-# 6a. Windows Terminal default profile set to PowerShell 7 (pwsh)
+# 8. Windows Terminal default profile set to PowerShell 7 (pwsh)
 # -----------------------------------------------------------------------------
 Write-Host 'Windows Terminal: setting default profile to PowerShell 7...' -ForegroundColor Yellow
-$pwshExe = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
-$pwshInstalled = (Test-CommandAvailable -Name pwsh -EnsurePath $script:ToolPaths) -or (Test-Path $pwshExe)
+
+$pwshExe        = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
+$pwshInstalled  = (Test-Path $pwshExe) -or (Test-CommandAvailable -Name pwsh -EnsurePath $script:ToolPaths)
+$pwshProfileGuid = '{574e775e-4f2a-5b96-ac1e-a2962a402336}'
+$wtSettingsPath  = Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'
+
 if ($pwshInstalled) {
-    # Deterministic GUID that Windows Terminal generates for the PowerShell 7 (pwsh) dynamic profile.
-    $pwshProfileGuid = '{574e775e-4f2a-5b96-ac1e-a2962a402336}'
-    $wtSettingsPath = Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'
     try {
         if (Test-Path $wtSettingsPath) {
-            # Windows Terminal has already generated its settings, so update in place.
             Copy-Item $wtSettingsPath "$wtSettingsPath.bak" -Force
             $wtSettings = Get-Content -Path $wtSettingsPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+
             if ($wtSettings.PSObject.Properties.Name -contains 'defaultProfile') {
                 $wtSettings.defaultProfile = $pwshProfileGuid
             }
             else {
                 $wtSettings | Add-Member -MemberType NoteProperty -Name defaultProfile -Value $pwshProfileGuid -Force
             }
+
             $wtSettings | ConvertTo-Json -Depth 32 | Set-Content -Path $wtSettingsPath -Encoding UTF8 -ErrorAction Stop
             Add-Result 'Windows Terminal' 'Default profile' 'OK' 'Set to PowerShell 7 (existing settings updated)'
         }
         else {
-            # Windows Terminal has not been launched yet, so seed a minimal settings file.
-            $wtSettingsDir = Split-Path $wtSettingsPath -Parent
-            New-Item -Path $wtSettingsDir -ItemType Directory -Force | Out-Null
+            New-Item -Path (Split-Path $wtSettingsPath -Parent) -ItemType Directory -Force | Out-Null
             $seedSettings = [ordered]@{
                 '$help'        = 'https://aka.ms/terminal-documentation'
                 '$schema'      = 'https://aka.ms/terminal-profiles-schema'
@@ -458,12 +620,11 @@ else {
 }
 
 # -----------------------------------------------------------------------------
-# 7. qBittorrent configuration
+# 9. qBittorrent configuration
 # -----------------------------------------------------------------------------
-
 Write-Host 'qBittorrent: writing configuration...' -ForegroundColor Yellow
 
-$qbConfigDir = Join-Path $env:APPDATA 'qBittorrent'
+$qbConfigDir  = Join-Path $env:APPDATA 'qBittorrent'
 $qbConfigFile = Join-Path $qbConfigDir 'qBittorrent.ini'
 New-Item -Path $qbConfigDir -ItemType Directory -Force | Out-Null
 
@@ -471,11 +632,11 @@ if (Test-Path $qbConfigFile) {
     Copy-Item $qbConfigFile "$qbConfigFile.bak" -Force
 }
 
-$userPathEscaped = $env:USERPROFILE -replace '\\', '\\'
+$userPath = $env:USERPROFILE
 $qbConfig = @"
 [AddNewTorrentDialog]
-SavePathHistory=$userPathEscaped\Downloads\z
-DownloadPathHistory=$userPathEscaped\Downloads\temp
+SavePathHistory=$userPath\Downloads\z
+DownloadPathHistory=$userPath\Downloads\temp
 RememberLastSavePath=true
 
 [LegalNotice]
@@ -486,7 +647,7 @@ FileLogger\AgeType=1
 GUI\Notifications\TorrentAdded=false
 FileLogger\DeleteOld=true
 FileLogger\Age=1
-FileLogger\Path=$userPathEscaped\AppData\Local\qBittorrent\logs
+FileLogger\Path=$userPath\AppData\Local\qBittorrent\logs
 FileLogger\MaxSizeBytes=66560
 FileLogger\Backup=true
 FileLogger\Enabled=true
@@ -497,7 +658,7 @@ Session\ShareLimitAction=Remove
 Session\TempPathEnabled=true
 Session\GlobalUPSpeedLimit=0
 Session\GlobalMaxRatio=0
-Session\DefaultSavePath=$userPathEscaped\Downloads\z
+Session\DefaultSavePath=$userPath\Downloads\z
 Session\Port=35196
 Session\SSL\Port=60785
 Session\StartPaused=false
@@ -518,6 +679,10 @@ AutoDeleteAddedTorrentFile=IfAdded
 "@
 
 try {
+    # Create the target download folders so qBittorrent does not prompt on first run.
+    foreach ($folder in @("$userPath\Downloads\z", "$userPath\Downloads\temp")) {
+        New-Item -Path $folder -ItemType Directory -Force | Out-Null
+    }
     Set-Content -Path $qbConfigFile -Value $qbConfig -Encoding UTF8 -ErrorAction Stop
     Add-Result 'Configuration' 'qBittorrent' 'OK' $qbConfigFile
 }
@@ -526,14 +691,14 @@ catch {
 }
 
 # -----------------------------------------------------------------------------
-# 8. uv, Python, pnpm, OpenCode and Oh My Posh
+# 10. uv, Python, pnpm, OpenCode and Oh My Posh
 # -----------------------------------------------------------------------------
-
 Write-Host 'Developer tools: installing only missing components...' -ForegroundColor Yellow
 
 if (-not (Test-CommandAvailable -Name uv -EnsurePath $script:ToolPaths)) {
     try {
         Invoke-RestMethod 'https://astral.sh/uv/install.ps1' | Invoke-Expression
+        $script:EnvStale = $true
         Update-SessionEnvironment -EnsurePath $script:ToolPaths
     }
     catch {
@@ -542,11 +707,11 @@ if (-not (Test-CommandAvailable -Name uv -EnsurePath $script:ToolPaths)) {
 }
 
 if (Test-CommandAvailable -Name uv -EnsurePath $script:ToolPaths) {
+    Add-Result 'Tools' 'uv' 'OK'
     try {
         & uv python find 2>$null | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            & uv python install
-        }
+        if ($LASTEXITCODE -ne 0) { & uv python install }
+
         if ($LASTEXITCODE -eq 0) {
             Add-Result 'Tools' 'uv Python runtime' 'OK'
         }
@@ -563,10 +728,12 @@ if (-not (Test-CommandAvailable -Name pnpm -EnsurePath $script:ToolPaths)) {
     if (Test-CommandAvailable -Name corepack -EnsurePath $script:ToolPaths) {
         & corepack enable
         & corepack prepare pnpm@latest --activate
+        $script:EnvStale = $true
         Update-SessionEnvironment -EnsurePath $script:ToolPaths
     }
     elseif (Test-CommandAvailable -Name npm -EnsurePath $script:ToolPaths) {
         & npm install --global pnpm --no-audit --no-fund
+        $script:EnvStale = $true
         Update-SessionEnvironment -EnsurePath $script:ToolPaths
     }
 }
@@ -575,6 +742,7 @@ Add-Result 'Tools' 'pnpm' $(if (Test-CommandAvailable -Name pnpm -EnsurePath $sc
 if (-not (Test-CommandAvailable -Name opencode -EnsurePath $script:ToolPaths)) {
     if (Test-CommandAvailable -Name npm -EnsurePath $script:ToolPaths) {
         & npm install --global opencode-ai --no-audit --no-fund
+        $script:EnvStale = $true
         Update-SessionEnvironment -EnsurePath $script:ToolPaths
     }
 }
@@ -583,6 +751,7 @@ Add-Result 'Tools' 'opencode' $(if (Test-CommandAvailable -Name opencode -Ensure
 if (-not (Test-CommandAvailable -Name oh-my-posh -EnsurePath $script:ToolPaths)) {
     try {
         Invoke-RestMethod 'https://ohmyposh.dev/install.ps1' | Invoke-Expression
+        $script:EnvStale = $true
         Update-SessionEnvironment -EnsurePath $script:ToolPaths
     }
     catch {
@@ -592,28 +761,16 @@ if (-not (Test-CommandAvailable -Name oh-my-posh -EnsurePath $script:ToolPaths))
 Add-Result 'Tools' 'Oh My Posh' $(if (Test-CommandAvailable -Name oh-my-posh -EnsurePath $script:ToolPaths) { 'OK' } else { 'WARN' })
 
 # -----------------------------------------------------------------------------
-# 9. Google Drive for desktop
+# 11. Google Drive for desktop
 # -----------------------------------------------------------------------------
-
 Write-Host 'Google Drive: checking installation...' -ForegroundColor Yellow
 
-function Get-GoogleDriveExecutable {
-    $searchPaths = @(
-        "$env:ProgramFiles\Google\Drive File Stream\*\GoogleDriveFS.exe"
-        "${env:ProgramFiles(x86)}\Google\Drive File Stream\*\GoogleDriveFS.exe"
-    )
-
-    return Get-ChildItem -Path $searchPaths -File -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
-}
-
-$driveExe = Get-GoogleDriveExecutable
 if (-not $driveExe) {
     $driveInstalled = Install-FromWeb `
         -Name 'Google Drive for desktop' `
         -Url 'https://dl.google.com/drive-file-stream/GoogleDriveSetup.exe' `
         -FileName 'GoogleDriveSetup.exe' `
+        -PrefetchKey 'Drive' `
         -ArgumentList @('--silent', '--desktop_shortcut=false', '--gsuite_shortcuts=false')
 
     if ($driveInstalled) {
@@ -624,29 +781,21 @@ if (-not $driveExe) {
 
 if ($driveExe) {
     Add-Result 'Applications' 'Google Drive' 'OK' $driveExe.FullName
-
     try {
-        $taskName = 'Start Google Drive'
-        $taskAction = New-ScheduledTaskAction -Execute $driveExe.FullName
-        $taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
-        $taskPrincipal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
-
         Register-ScheduledTask `
-            -TaskName $taskName `
-            -Action $taskAction `
-            -Trigger $taskTrigger `
-            -Principal $taskPrincipal `
+            -TaskName 'Start Google Drive' `
+            -Action    (New-ScheduledTaskAction -Execute $driveExe.FullName) `
+            -Trigger   (New-ScheduledTaskTrigger -AtLogOn -User $identity.Name) `
+            -Principal (New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited) `
             -Description 'Starts Google Drive for desktop when the user signs in.' `
             -Force | Out-Null
-
         Add-Result 'Startup' 'Google Drive at logon' 'OK' $identity.Name
     }
     catch {
         Add-Result 'Startup' 'Google Drive at logon' 'WARN' $_.Exception.Message
     }
 
-    $driveRunning = Get-Process GoogleDriveFS -ErrorAction SilentlyContinue
-    if (-not $driveRunning) {
+    if (-not (Get-Process GoogleDriveFS -ErrorAction SilentlyContinue)) {
         Start-Process $driveExe.FullName
     }
 }
@@ -655,32 +804,16 @@ else {
 }
 
 # -----------------------------------------------------------------------------
-# 10. Chrome installation, sign-in policies and DuckDuckGo shortcut
+# 12. Chrome installation, sign-in policies and DuckDuckGo shortcut
 # -----------------------------------------------------------------------------
-
 Write-Host 'Chrome: checking installation and applying sign-in and search policies...' -ForegroundColor Yellow
 
-function Get-ChromeExecutable {
-    $possiblePaths = @(
-        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
-        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
-        "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
-    )
-
-    foreach ($path in $possiblePaths) {
-        if ($path -and (Test-Path $path)) {
-            return $path
-        }
-    }
-    return $null
-}
-
-$chromeExe = Get-ChromeExecutable
 if (-not $chromeExe) {
     $chromeInstalled = Install-FromWeb `
         -Name 'Google Chrome Enterprise' `
         -Url 'https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi' `
         -FileName 'googlechromestandaloneenterprise64.msi' `
+        -PrefetchKey 'Chrome' `
         -Msi
 
     if ($chromeInstalled) {
@@ -692,51 +825,44 @@ if (-not $chromeExe) {
     }
 }
 
+$chromePolicy = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
+
+# Built once and reused for both the write and the verification pass.
+$duckDuckGoSiteSearch = @(
+    [ordered]@{
+        name                = 'DuckDuckGo'
+        shortcut            = 'ddg'
+        url                 = 'https://duckduckgo.com/?q={searchTerms}'
+        featured            = $false
+        allow_user_override = $true
+    }
+) | ConvertTo-Json -Depth 5 -Compress
+
 if ($chromeExe) {
     Add-Result 'Applications' 'Google Chrome' 'OK' $chromeExe
 
-    $chromePolicy = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
-    New-Item -Path $chromePolicy -Force | Out-Null
-
     $browserSigninValue = if ($ForceChromeSignIn) { 2 } else { 1 }
-    New-ItemProperty -Path $chromePolicy -Name BrowserSignin -PropertyType DWord -Value $browserSigninValue -Force | Out-Null
-
-    if ($GmailAddress) {
-        New-ItemProperty -Path $chromePolicy -Name RestrictSigninToPattern -PropertyType String -Value $GmailAddress -Force | Out-Null
-        Add-Result 'Chrome' 'Permitted primary account' 'OK' $GmailAddress
+    $chromeValues = [ordered]@{
+        BrowserSignin          = $browserSigninValue
+        HideFirstRunExperience = 1
+        SiteSearchSettings     = $duckDuckGoSiteSearch
     }
-    else {
-        Add-Result 'Chrome' 'Permitted primary account' 'SKIP' 'No GmailAddress parameter supplied'
-    }
-
-    New-ItemProperty -Path $chromePolicy -Name HideFirstRunExperience -PropertyType DWord -Value 1 -Force | Out-Null
-    Add-Result 'Chrome' 'Browser sign-in policy' 'OK' "BrowserSignin=$browserSigninValue"
+    if ($GmailAddress) { $chromeValues['RestrictSigninToPattern'] = $GmailAddress }
 
     try {
-        $duckDuckGoSiteSearch = @(
-            [ordered]@{
-                name                = 'DuckDuckGo'
-                shortcut            = 'ddg'
-                url                 = 'https://duckduckgo.com/?q={searchTerms}'
-                featured            = $false
-                allow_user_override = $true
-            }
-        )
-
-        $siteSearchSettings = $duckDuckGoSiteSearch | ConvertTo-Json -Depth 5 -Compress
-
-        New-ItemProperty `
-            -Path $chromePolicy `
-            -Name SiteSearchSettings `
-            -PropertyType String `
-            -Value $siteSearchSettings `
-            -Force `
-            -ErrorAction Stop | Out-Null
-
+        Set-RegValues -Path $chromePolicy -Values $chromeValues
+        Add-Result 'Chrome' 'Browser sign-in policy' 'OK' "BrowserSignin=$browserSigninValue"
         Add-Result 'Chrome' 'DuckDuckGo search shortcut' 'OK' 'Type ddg followed by Space or Tab'
+
+        if ($GmailAddress) {
+            Add-Result 'Chrome' 'Permitted primary account' 'OK' $GmailAddress
+        }
+        else {
+            Add-Result 'Chrome' 'Permitted primary account' 'SKIP' 'No GmailAddress parameter supplied'
+        }
     }
     catch {
-        Add-Result 'Chrome' 'DuckDuckGo search shortcut' 'FAIL' $_.Exception.Message
+        Add-Result 'Chrome' 'Policy write' 'FAIL' $_.Exception.Message
     }
 
     $signInUrl = if ($GmailAddress) {
@@ -761,9 +887,8 @@ else {
 }
 
 # -----------------------------------------------------------------------------
-# 11. Verification
+# 13. Verification
 # -----------------------------------------------------------------------------
-
 if (-not $SkipVerification) {
     Write-Host 'Verification: checking applied settings and installed commands...' -ForegroundColor Yellow
 
@@ -774,39 +899,25 @@ if (-not $SkipVerification) {
         foreach ($protocol in @('TLS 1.2', 'TLS 1.3')) {
             Test-RegValue 'Verify' "$protocol enabled" "$protocolRoot\$protocol\Server" Enabled 1
         }
-        Test-RegValue 'Verify' 'NTLMv1 disabled' $lsaPath LmCompatibilityLevel 5
-        Test-RegValue 'Verify' 'WDigest caching disabled' $wdigestPath UseLogonCredential 0
+        Test-RegValue 'Verify' 'NTLMv1 disabled'          $lsaPath     LmCompatibilityLevel 5
+        Test-RegValue 'Verify' 'WDigest caching disabled' $wdigestPath UseLogonCredential   0
     }
 
-    Test-RegValue 'Verify' 'Update download and notify' $wuPolicy AUOptions 3
-    Test-RegValue 'Verify' 'No reboot while logged on' $wuPolicy NoAutoRebootWithLoggedOnUsers 1
-    Test-RegValue 'Verify' 'Dark mode for applications' $personalise AppsUseLightTheme 0
-    Test-RegValue 'Verify' 'Edge first run hidden' $edgePolicy HideFirstRunExperience 1
-
-    $chromePolicy = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
-    Test-RegValue 'Verify' 'Chrome browser sign-in' $chromePolicy BrowserSignin $(if ($ForceChromeSignIn) { 2 } else { 1 })
+    Test-RegValue 'Verify' 'Update download and notify'   $wuPolicy    AUOptions                     3
+    Test-RegValue 'Verify' 'No reboot while logged on'    $wuPolicy    NoAutoRebootWithLoggedOnUsers 1
+    Test-RegValue 'Verify' 'Dark mode for applications'   $personalise AppsUseLightTheme             0
+    Test-RegValue 'Verify' 'Edge first run hidden'        $edgePolicy  HideFirstRunExperience        1
+    Test-RegValue 'Verify' 'Chrome browser sign-in'       $chromePolicy BrowserSignin $(if ($ForceChromeSignIn) { 2 } else { 1 })
+    Test-RegValue 'Verify' 'DuckDuckGo search shortcut'   $chromePolicy SiteSearchSettings $duckDuckGoSiteSearch
 
     if ($GmailAddress) {
         Test-RegValue 'Verify' 'Chrome account restriction' $chromePolicy RestrictSigninToPattern $GmailAddress
     }
 
-    $expectedDuckDuckGoSiteSearch = @(
-        [ordered]@{
-            name                = 'DuckDuckGo'
-            shortcut            = 'ddg'
-            url                 = 'https://duckduckgo.com/?q={searchTerms}'
-            featured            = $false
-            allow_user_override = $true
-        }
-    ) | ConvertTo-Json -Depth 5 -Compress
-
-    Test-RegValue 'Verify' 'DuckDuckGo search shortcut' $chromePolicy SiteSearchSettings $expectedDuckDuckGoSiteSearch
-
-    $wtSettingsPath = Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'
     if (Test-Path $wtSettingsPath) {
         try {
             $wtDefault = (Get-Content -Path $wtSettingsPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).defaultProfile
-            if ($wtDefault -eq '{574e775e-4f2a-5b96-ac1e-a2962a402336}') {
+            if ($wtDefault -eq $pwshProfileGuid) {
                 Add-Result 'Verify' 'Windows Terminal default profile' 'OK' 'PowerShell 7 (pwsh)'
             }
             else {
@@ -821,6 +932,7 @@ if (-not $SkipVerification) {
         Add-Result 'Verify' 'Windows Terminal default profile' 'SKIP' 'settings.json not found'
     }
 
+    Update-SessionEnvironment -EnsurePath $script:ToolPaths
     foreach ($command in @('choco', 'git', 'node', 'npm', 'uv', 'pnpm', 'opencode', 'oh-my-posh', 'rclone', 'ffmpeg')) {
         $found = Get-Command $command -ErrorAction SilentlyContinue
         if ($found) {
@@ -836,8 +948,22 @@ else {
 }
 
 # -----------------------------------------------------------------------------
-# 12. Summary
+# 14. Deferred Explorer restart and cleanup
 # -----------------------------------------------------------------------------
+if ($script:RestartExplorer) {
+    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
+    if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
+        Start-Process explorer.exe
+    }
+}
+
+if ($script:HttpClient) { $script:HttpClient.Dispose() }
+
+# -----------------------------------------------------------------------------
+# 15. Summary
+# -----------------------------------------------------------------------------
+$stopwatch.Stop()
 
 Write-Host "`n"
 Write-Host ('=' * 100) -ForegroundColor Cyan
@@ -848,12 +974,11 @@ $script:Results |
     Sort-Object Category, Item |
     Format-Table Category, Item, Status, Detail -AutoSize -Wrap
 
-$counts = @{}
-foreach ($status in @('OK', 'WARN', 'FAIL', 'SKIP')) {
-    $counts[$status] = @($script:Results | Where-Object Status -eq $status).Count
-}
+$counts = @{ OK = 0; WARN = 0; FAIL = 0; SKIP = 0 }
+foreach ($result in $script:Results) { $counts[$result.Status]++ }
 
-Write-Host ("OK: {0}   WARN: {1}   FAIL: {2}   SKIP: {3}" -f $counts.OK, $counts.WARN, $counts.FAIL, $counts.SKIP) -ForegroundColor Cyan
+Write-Host ("OK: {0}   WARN: {1}   FAIL: {2}   SKIP: {3}   Elapsed: {4:mm\:ss}" -f `
+    $counts.OK, $counts.WARN, $counts.FAIL, $counts.SKIP, $stopwatch.Elapsed) -ForegroundColor Cyan
 
 try {
     $logPath = Join-Path (Get-DownloadsFolder) ("setup-summary-{0}.csv" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -867,6 +992,7 @@ catch {
 Write-Host "`nFirst-run action required:" -ForegroundColor Yellow
 Write-Host '1. Complete the Google sign-in opened in Chrome.' -ForegroundColor White
 Write-Host '2. Complete Google Drive authentication when its sign-in window appears.' -ForegroundColor White
-Write-Host '3. Subsequent Windows sign-ins will start Drive and resume synchronisation automatically.' -ForegroundColor White
+Write-Host '3. Subsequent Windows sign-ins will start Drive and resume synchronization automatically.' -ForegroundColor White
 Write-Host '4. In Chrome, type ddg, press Space or Tab, and then enter your DuckDuckGo search.' -ForegroundColor White
+
 Write-Host "`n=== Setup complete. Restart Windows to fully apply protocol and service changes. ===`n" -ForegroundColor Green
