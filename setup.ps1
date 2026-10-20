@@ -1079,23 +1079,20 @@ else {
 if (Test-CommandAvailable -Name opencode) {
     Add-Result 'Tools' 'opencode' 'OK' 'Already present'
 }
+elseif (-not (Test-CommandAvailable -Name npm)) {
+    Add-Result 'Tools' 'opencode' 'FAIL' 'npm not available'
+}
 else {
-    $openCodeSpec = Resolve-PackageSpec -Name 'opencode-ai' -Version $OpenCodeVersion
-    if (-not $openCodeSpec) {
-        Add-Result 'Tools' 'opencode' 'SKIP' 'No -OpenCodeVersion supplied and -AllowUnpinnedVersions not set'
-    }
-    elseif (-not (Test-CommandAvailable -Name npm)) {
-        Add-Result 'Tools' 'opencode' 'FAIL' 'npm not available'
+    # Official OpenCode npm installation: npm install -g @opencode/cli
+    # A supplied -OpenCodeVersion pins the package as @opencode/cli@<version>.
+    $openCodeSpec = if ($OpenCodeVersion) { "@opencode/cli@$OpenCodeVersion" } else { '@opencode/cli' }
+    $exit = Invoke-Native -FilePath npm -Arguments @('install', '--global', $openCodeSpec)
+    Update-SessionPath -EnsurePath $script:ToolPaths
+    if ($exit -eq 0 -and (Test-CommandAvailable -Name opencode)) {
+        Add-Result 'Tools' 'opencode' 'OK' $openCodeSpec
     }
     else {
-        $exit = Invoke-Native -FilePath npm -Arguments @('install', '--global', $openCodeSpec, '--no-audit', '--no-fund')
-        Update-SessionPath -EnsurePath $script:ToolPaths
-        if ($exit -eq 0 -and (Test-CommandAvailable -Name opencode)) {
-            Add-Result 'Tools' 'opencode' 'OK' $openCodeSpec
-        }
-        else {
-            Add-Result 'Tools' 'opencode' 'FAIL' "Exit code $exit"
-        }
+        Add-Result 'Tools' 'opencode' 'FAIL' "Exit code $exit"
     }
 }
 
@@ -1177,7 +1174,220 @@ else {
 }
 
 # -----------------------------------------------------------------------------
-# 14. Chrome installation, sign-in policies and DuckDuckGo shortcut
+# 14. File Explorer Quick Access - keep Desktop, Downloads and Google Drive
+# -----------------------------------------------------------------------------
+# Desired state: only Desktop, Downloads and the Google Drive mount are pinned.
+# Every other Quick Access entry (Documents, Pictures, Music, Videos, other
+# pinned folders) is removed, and frequent folders are hidden so Windows does
+# not add them back automatically. Pinning uses Explorer's own pintohome verb.
+# That verb toggles the pin, so the current state is always checked first.
+Write-Host 'Explorer: configuring Quick Access (Desktop, Downloads, Google Drive)...' -ForegroundColor Yellow
+
+$script:QuickAccessNamespace = 'shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}'
+$script:DriveTaskName        = 'Pin Google Drive to Quick Access'
+$script:DriveHelperDir       = Join-Path $env:LOCALAPPDATA 'WorkstationSetup'
+$script:DriveHelperPath      = Join-Path $script:DriveHelperDir 'Pin-GoogleDriveQuickAccess.ps1'
+$script:DrivePinnedMarker    = Join-Path $script:DriveHelperDir 'google-drive-pinned.flag'
+
+function ConvertTo-QuickAccessKey {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    $trimmed = $Path.Trim()
+    # Keep drive roots as "G:\"; trim the trailing slash on folders.
+    if ($trimmed -match '^[A-Za-z]:\\?$') { return ($trimmed.Substring(0, 2) + '\').ToUpperInvariant() }
+    return $trimmed.TrimEnd('\').ToUpperInvariant()
+}
+
+function Get-QuickAccessItems {
+    $shell = New-Object -ComObject Shell.Application
+    $items = [System.Collections.Generic.List[psobject]]::new()
+    foreach ($item in @($shell.Namespace($script:QuickAccessNamespace).Items())) {
+        $pinned = $null
+        try { $pinned = $item.ExtendedProperty('System.Home.IsPinned') } catch { $pinned = $null }
+        $items.Add([pscustomobject]@{
+            Name   = $item.Name
+            Path   = $item.Path
+            Key    = ConvertTo-QuickAccessKey $item.Path
+            # Where Windows does not expose the property, treat the entry as pinned.
+            Pinned = if ($null -eq $pinned) { $true } else { [bool]$pinned }
+            Item   = $item
+        })
+    }
+    return ,$items
+}
+
+function Set-QuickAccessPin {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [switch]$Unpin
+    )
+    $key      = ConvertTo-QuickAccessKey $Path
+    $existing = (Get-QuickAccessItems) | Where-Object { $_.Key -eq $key } | Select-Object -First 1
+
+    if ($Unpin) {
+        if (-not $existing) { return 'Not present' }
+        $verb = if ($existing.Pinned) { 'unpinfromhome' } else { 'removefromhome' }
+        $existing.Item.InvokeVerb($verb)
+        Start-Sleep -Milliseconds 400
+        # Some entries (for example default frequent folders) ignore one verb.
+        $still = (Get-QuickAccessItems) | Where-Object { $_.Key -eq $key } | Select-Object -First 1
+        if ($still) {
+            $fallback = if ($verb -eq 'unpinfromhome') { 'removefromhome' } else { 'unpinfromhome' }
+            $still.Item.InvokeVerb($fallback)
+            Start-Sleep -Milliseconds 400
+            if ((Get-QuickAccessItems) | Where-Object { $_.Key -eq $key }) { throw 'Entry is still present after unpin' }
+        }
+        return 'Removed'
+    }
+
+    if ($existing -and $existing.Pinned) { return 'Already pinned' }
+    if (-not (Test-Path -LiteralPath $Path)) { throw "Path not found: $Path" }
+    $shell = New-Object -ComObject Shell.Application
+    $shell.Namespace($Path).Self.InvokeVerb('pintohome')
+    Start-Sleep -Milliseconds 400
+    $check = (Get-QuickAccessItems) | Where-Object { $_.Key -eq $key -and $_.Pinned } | Select-Object -First 1
+    if (-not $check) { throw 'Pin was not applied' }
+    return 'Pinned'
+}
+
+function Get-GoogleDriveMountRoot {
+    # Google Drive for desktop mounts a virtual drive labelled "Google Drive"
+    # (G: by default, but the letter can differ). It appears only after sign-in.
+    foreach ($disk in @(Get-CimInstance Win32_LogicalDisk -ErrorAction SilentlyContinue)) {
+        if ($disk.VolumeName -eq 'Google Drive') { return ($disk.DeviceID + '\') }
+    }
+    return $null
+}
+
+$script:QuickAccessKeep = [ordered]@{
+    'Desktop'   = [Environment]::GetFolderPath('Desktop')
+    'Downloads' = Get-DownloadsFolder
+}
+$script:QuickAccessConfigured = $false
+
+try {
+    # Back up the Quick Access pin database before changing it.
+    $qaDatabase = Join-Path $env:APPDATA 'Microsoft\Windows\Recent\AutomaticDestinations\f01b4d95cf55d32a.automaticDestinations-ms'
+    if (Test-Path -LiteralPath $qaDatabase) {
+        Copy-Item -LiteralPath $qaDatabase -Destination (Join-Path $script:BackupDir 'quick-access-pins.automaticDestinations-ms') -Force
+        Add-Result 'Backup' 'Quick Access pins' 'OK' $qaDatabase
+    }
+
+    # Hide frequent folders so Music, Videos, etc. are not re-added automatically.
+    Set-RegValues -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer' -Values ([ordered]@{ ShowFrequent = 0 })
+    Add-Result 'Explorer' 'Quick Access frequent folders' 'OK' 'Hidden'
+
+    # Pin the folders to keep first, so they hold the top positions.
+    foreach ($name in $script:QuickAccessKeep.Keys) {
+        try {
+            $outcome = Set-QuickAccessPin -Path $script:QuickAccessKeep[$name]
+            Add-Result 'Explorer' "Quick Access: $name" 'OK' "$outcome ($($script:QuickAccessKeep[$name]))"
+        }
+        catch {
+            Add-Result 'Explorer' "Quick Access: $name" 'WARN' $_.Exception.Message
+        }
+    }
+
+    # Remove everything else. The Google Drive mount is preserved if present.
+    $keepKeys = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($path in $script:QuickAccessKeep.Values) { [void]$keepKeys.Add((ConvertTo-QuickAccessKey $path)) }
+    $driveRoot = Get-GoogleDriveMountRoot
+    if ($driveRoot) { [void]$keepKeys.Add((ConvertTo-QuickAccessKey $driveRoot)) }
+
+    foreach ($entry in (Get-QuickAccessItems)) {
+        if ($keepKeys.Contains($entry.Key)) { continue }
+        try {
+            [void](Set-QuickAccessPin -Path $entry.Path -Unpin)
+            Add-Result 'Explorer' "Quick Access: $($entry.Name)" 'OK' 'Removed'
+        }
+        catch {
+            Add-Result 'Explorer' "Quick Access: $($entry.Name)" 'WARN' $_.Exception.Message
+        }
+    }
+    $script:QuickAccessConfigured = $true
+}
+catch {
+    Add-Result 'Explorer' 'Quick Access' 'FAIL' $_.Exception.Message
+}
+
+# --- Google Drive pin ---------------------------------------------------------
+# On a fresh install the Drive volume does not exist until the user completes
+# Google Drive sign-in, which happens after this script finishes. In that case
+# a per-user scheduled task waits for the mount, pins it once, and then stands
+# down. If Drive is already mounted (re-run), it is pinned immediately.
+$driveHelper = @'
+$ErrorActionPreference = 'Stop'
+$namespace = 'shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}'
+$marker    = '__MARKER__'
+if (Test-Path -LiteralPath $marker) { exit 0 }
+$deadline = (Get-Date).AddMinutes(30)
+$root = $null
+while (-not $root -and (Get-Date) -lt $deadline) {
+    $disk = Get-CimInstance Win32_LogicalDisk -ErrorAction SilentlyContinue |
+        Where-Object { $_.VolumeName -eq 'Google Drive' } | Select-Object -First 1
+    if ($disk) { $root = $disk.DeviceID + '\' } else { Start-Sleep -Seconds 15 }
+}
+if (-not $root) { exit 1 }
+$shell  = New-Object -ComObject Shell.Application
+$pinned = $false
+foreach ($item in @($shell.Namespace($namespace).Items())) {
+    if ($item.Path -and ($item.Path.TrimEnd('\') -ieq $root.TrimEnd('\'))) {
+        $flag = $null
+        try { $flag = $item.ExtendedProperty('System.Home.IsPinned') } catch { $flag = $null }
+        if ($null -eq $flag -or [bool]$flag) { $pinned = $true }
+    }
+}
+# pintohome toggles, so it is invoked only when the drive is not already pinned.
+if (-not $pinned) { $shell.Namespace($root).Self.InvokeVerb('pintohome') }
+Set-Content -LiteralPath $marker -Value ("Pinned {0} at {1:s}" -f $root, (Get-Date)) -Encoding ASCII
+Unregister-ScheduledTask -TaskName '__TASK__' -Confirm:$false -ErrorAction SilentlyContinue
+exit 0
+'@
+
+if (-not $script:QuickAccessConfigured) {
+    Add-Result 'Explorer' 'Quick Access: Google Drive' 'SKIP' 'Quick Access configuration failed'
+}
+elseif ($driveRoot) {
+    try {
+        $outcome = Set-QuickAccessPin -Path $driveRoot
+        Add-Result 'Explorer' 'Quick Access: Google Drive' 'OK' "$outcome ($driveRoot)"
+        Unregister-ScheduledTask -TaskName $script:DriveTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    catch {
+        Add-Result 'Explorer' 'Quick Access: Google Drive' 'WARN' $_.Exception.Message
+    }
+}
+elseif (-not $driveExe) {
+    Add-Result 'Explorer' 'Quick Access: Google Drive' 'SKIP' 'Google Drive for desktop is not installed'
+}
+else {
+    try {
+        New-Item -Path $script:DriveHelperDir -ItemType Directory -Force | Out-Null
+        Remove-Item -LiteralPath $script:DrivePinnedMarker -Force -ErrorAction SilentlyContinue
+        $helperText = $driveHelper.Replace('__MARKER__', $script:DrivePinnedMarker).Replace('__TASK__', $script:DriveTaskName)
+        [System.IO.File]::WriteAllText($script:DriveHelperPath, $helperText, [System.Text.UTF8Encoding]::new($false))
+
+        $taskParams = @{
+            TaskName    = $script:DriveTaskName
+            Action      = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $script:DriveHelperPath)
+            Trigger     = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
+            Principal   = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
+            Settings    = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 35) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+            Description = 'Pins the Google Drive for desktop volume to File Explorer Quick Access once it is mounted.'
+            Force       = $true
+        }
+        Register-ScheduledTask @taskParams | Out-Null
+        # Start now so the pin is applied as soon as the user signs in to Drive.
+        Start-ScheduledTask -TaskName $script:DriveTaskName
+        Add-Result 'Explorer' 'Quick Access: Google Drive' 'SKIP' 'Pending Drive sign-in; task will pin it within 30 minutes or at next logon'
+    }
+    catch {
+        Add-Result 'Explorer' 'Quick Access: Google Drive' 'WARN' $_.Exception.Message
+    }
+}
+
+# -----------------------------------------------------------------------------
+# 15. Chrome installation, sign-in policies and DuckDuckGo shortcut
 # -----------------------------------------------------------------------------
 Write-Host 'Chrome: checking installation and applying policies...' -ForegroundColor Yellow
 
@@ -1265,7 +1475,7 @@ else {
 }
 
 # -----------------------------------------------------------------------------
-# 15. Verification
+# 16. Verification
 # -----------------------------------------------------------------------------
 if (-not $SkipVerification) {
     Write-Host 'Verification: checking applied settings and installed commands...' -ForegroundColor Yellow
@@ -1298,6 +1508,40 @@ if (-not $SkipVerification) {
         Test-RegValue 'Verify' 'DuckDuckGo search shortcut' $chromePolicy 'SiteSearchSettings' $duckDuckGoSiteSearch
         if ($signinPattern) {
             Test-RegValue 'Verify' 'Chrome account restriction' $chromePolicy 'RestrictSigninToPattern' $signinPattern
+        }
+    }
+
+    if ($script:QuickAccessConfigured) {
+        Test-RegValue 'Verify' 'Quick Access frequent folders hidden' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer' 'ShowFrequent' 0
+        try {
+            $qaNow     = Get-QuickAccessItems
+            $qaPinned  = @($qaNow | Where-Object { $_.Pinned } | ForEach-Object { $_.Key })
+            foreach ($name in $script:QuickAccessKeep.Keys) {
+                if ($qaPinned -contains (ConvertTo-QuickAccessKey $script:QuickAccessKeep[$name])) {
+                    Add-Result 'Verify' "Quick Access pinned: $name" 'OK'
+                }
+                else {
+                    Add-Result 'Verify' "Quick Access pinned: $name" 'WARN' 'Not pinned'
+                }
+            }
+            $removed = @{
+                'Documents' = [Environment]::GetFolderPath('MyDocuments')
+                'Pictures'  = [Environment]::GetFolderPath('MyPictures')
+                'Music'     = [Environment]::GetFolderPath('MyMusic')
+                'Videos'    = [Environment]::GetFolderPath('MyVideos')
+            }
+            foreach ($name in $removed.Keys) {
+                $key = ConvertTo-QuickAccessKey $removed[$name]
+                if ($qaNow | Where-Object { $_.Key -eq $key }) {
+                    Add-Result 'Verify' "Quick Access removed: $name" 'WARN' 'Still present'
+                }
+                else {
+                    Add-Result 'Verify' "Quick Access removed: $name" 'OK'
+                }
+            }
+        }
+        catch {
+            Add-Result 'Verify' 'Quick Access state' 'WARN' $_.Exception.Message
         }
     }
 
@@ -1335,7 +1579,7 @@ else {
 }
 
 # -----------------------------------------------------------------------------
-# 16. Optional Explorer restart and cleanup
+# 17. Optional Explorer restart and cleanup
 # -----------------------------------------------------------------------------
 if ($RestartExplorer) {
     try {
@@ -1354,7 +1598,7 @@ foreach ($entry in $script:Prefetch.Values) {
 Remove-Item -LiteralPath $script:WorkDir -Recurse -Force -ErrorAction SilentlyContinue
 
 # -----------------------------------------------------------------------------
-# 17. Summary and exit code
+# 18. Summary and exit code
 # -----------------------------------------------------------------------------
 $stopwatch.Stop()
 
@@ -1394,7 +1638,7 @@ catch {
 Write-Host "`nFirst-run actions required:" -ForegroundColor Yellow
 Write-Host '1. Complete the Google sign-in opened in Chrome. Signing in to the website does not sign in the Chrome profile; use the profile icon for that.' -ForegroundColor White
 Write-Host '2. Confirm applied browser policies at chrome://policy and edge://policy.' -ForegroundColor White
-Write-Host '3. Complete Google Drive authentication when its sign-in window appears.' -ForegroundColor White
+Write-Host '3. Complete Google Drive authentication when its sign-in window appears. The Google Drive volume is then pinned to Quick Access automatically.' -ForegroundColor White
 Write-Host '4. In Chrome, type ddg, press Space or Tab, and then enter your DuckDuckGo search.' -ForegroundColor White
 if (-not $RestartExplorer) {
     Write-Host '5. Sign out and back in to apply dark mode fully.' -ForegroundColor White
